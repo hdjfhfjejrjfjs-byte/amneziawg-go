@@ -1,16 +1,19 @@
-/* SPDX-License-Identifier: MIT
- *
- * Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
- */
-
 package device
 
+/*
+#include "hiddify_rs.h"
+*/
+import "C"
+
 import (
+	"crypto/cipher"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"time"
+	"unsafe"
 
 	"golang.org/x/crypto/blake2s"
 	"golang.org/x/crypto/chacha20"
@@ -63,13 +66,13 @@ const (
 )
 
 const (
-	MessageInitiationSize      = 148                                           // size of handshake initiation message
-	MessageResponseSize        = 92                                            // size of response message
-	MessageCookieReplySize     = 64                                            // size of cookie reply message
-	MessageTransportHeaderSize = 16                                            // size of data preceding content in transport message
-	MessageTransportSize       = MessageTransportHeaderSize + poly1305.TagSize // size of empty transport
-	MessageKeepaliveSize       = MessageTransportSize                          // size of keepalive
-	MessageHandshakeSize       = MessageInitiationSize                         // size of largest handshake related message
+	MessageInitiationSize      = 148
+	MessageResponseSize        = 92
+	MessageCookieReplySize     = 64
+	MessageTransportHeaderSize = 16
+	MessageTransportSize       = MessageTransportHeaderSize + poly1305.TagSize
+	MessageKeepaliveSize       = MessageTransportSize
+	MessageHandshakeSize       = MessageInitiationSize
 )
 
 const (
@@ -77,12 +80,6 @@ const (
 	MessageTransportOffsetCounter  = 8
 	MessageTransportOffsetContent  = 16
 )
-
-/* Type is an 8-bit field, followed by 3 nul bytes,
- * by marshalling the messages in little-endian byteorder
- * we can treat these as a 32-bit unsigned int (for now)
- *
- */
 
 type MessageInitiation struct {
 	Type      uint32
@@ -121,15 +118,15 @@ type MessageCookieReply struct {
 type Handshake struct {
 	state                     handshakeState
 	mutex                     sync.RWMutex
-	hash                      [blake2s.Size]byte       // hash value
-	chainKey                  [blake2s.Size]byte       // chain key
-	presharedKey              NoisePresharedKey        // psk
-	localEphemeral            NoisePrivateKey          // ephemeral secret key
-	localIndex                uint32                   // used to clear hash-table
-	remoteIndex               uint32                   // index for sending
-	remoteStatic              NoisePublicKey           // long term key
-	remoteEphemeral           NoisePublicKey           // ephemeral public key
-	precomputedStaticStatic   [NoisePublicKeySize]byte // precomputed shared secret
+	hash                      [blake2s.Size]byte
+	chainKey                  [blake2s.Size]byte
+	presharedKey              NoisePresharedKey
+	localEphemeral            NoisePrivateKey
+	localIndex                uint32
+	remoteIndex               uint32
+	remoteStatic              NoisePublicKey
+	remoteEphemeral           NoisePublicKey
+	precomputedStaticStatic   [NoisePublicKeySize]byte
 	lastTimestamp             tai64n.Timestamp
 	lastInitiationConsumption time.Time
 	lastSentHandshake         time.Time
@@ -141,16 +138,24 @@ var (
 	ZeroNonce       [chacha20poly1305.NonceSize]byte
 )
 
+func init() {
+	C.hiddify_wg_noise_initial_keys(
+		(*C.uint8_t)(unsafe.Pointer(&InitialChainKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&InitialHash[0])),
+	)
+}
+
 func mixKey(dst, c *[blake2s.Size]byte, data []byte) {
 	KDF1(dst, c[:], data)
 }
 
 func mixHash(dst, h *[blake2s.Size]byte, data []byte) {
-	hash, _ := blake2s.New256(nil)
-	hash.Write(h[:])
-	hash.Write(data)
-	hash.Sum(dst[:0])
-	hash.Reset()
+	dp, dl := rsBytesPtr(data)
+	C.hiddify_wg_noise_mix_hash(
+		(*C.uint8_t)(unsafe.Pointer(&h[0])),
+		dp, dl,
+		(*C.uint8_t)(unsafe.Pointer(&dst[0])),
+	)
 }
 
 func (h *Handshake) Clear() {
@@ -170,11 +175,87 @@ func (h *Handshake) mixKey(data []byte) {
 	mixKey(&h.chainKey, &h.chainKey, data)
 }
 
-/* Do basic precomputations
- */
-func init() {
-	InitialChainKey = blake2s.Sum256([]byte(NoiseConstruction))
-	mixHash(&InitialHash, &InitialChainKey, []byte(WGIdentifier))
+type rsAeadCore struct {
+	h C.uintptr_t
+}
+
+func freeAeadCore(h C.uintptr_t) {
+	if h != 0 {
+		C.hiddify_wg_aead_free(h)
+	}
+}
+
+type rsWgAEAD struct {
+	core *rsAeadCore
+}
+
+func newRsWgAEAD(key *[32]byte) cipher.AEAD {
+	h := C.hiddify_wg_aead_new((*C.uint8_t)(unsafe.Pointer(&key[0])))
+	c := &rsAeadCore{h: h}
+	runtime.AddCleanup(c, freeAeadCore, h)
+	return &rsWgAEAD{core: c}
+}
+
+func (a *rsWgAEAD) NonceSize() int { return chacha20poly1305.NonceSize }
+func (a *rsWgAEAD) Overhead() int  { return chacha20poly1305.Overhead }
+
+func sliceForAppend(in []byte, n int) (head, tail []byte) {
+	if total := len(in) + n; cap(in) >= total {
+		head = in[:total]
+	} else {
+		head = make([]byte, total)
+		copy(head, in)
+	}
+	tail = head[len(in):]
+	return
+}
+
+func (a *rsWgAEAD) Seal(dst, nonce, plaintext, additionalData []byte) []byte {
+	if len(nonce) != chacha20poly1305.NonceSize {
+		panic("chacha20poly1305: bad nonce length passed to Seal")
+	}
+	ret, out := sliceForAppend(dst, len(plaintext)+chacha20poly1305.Overhead)
+	copy(out, plaintext)
+	ap, al := rsBytesPtr(additionalData)
+	n := C.hiddify_wg_aead_seal(
+		a.core.h,
+		(*C.uint8_t)(unsafe.Pointer(&nonce[0])),
+		ap, al,
+		(*C.uint8_t)(unsafe.Pointer(&out[0])),
+		C.size_t(len(out)),
+		C.size_t(len(plaintext)),
+	)
+	runtime.KeepAlive(a.core)
+	if n < 0 {
+		panic("chacha20poly1305: seal failed")
+	}
+	return ret[:len(dst)+int(n)]
+}
+
+var errAeadOpenFailed = errors.New("chacha20poly1305: message authentication failed")
+
+func (a *rsWgAEAD) Open(dst, nonce, ciphertext, additionalData []byte) ([]byte, error) {
+	if len(nonce) != chacha20poly1305.NonceSize {
+		panic("chacha20poly1305: bad nonce length passed to Open")
+	}
+	if len(ciphertext) < chacha20poly1305.Overhead {
+		return nil, errAeadOpenFailed
+	}
+	ret, out := sliceForAppend(dst, len(ciphertext))
+	copy(out, ciphertext)
+	ap, al := rsBytesPtr(additionalData)
+	n := C.hiddify_wg_aead_open(
+		a.core.h,
+		(*C.uint8_t)(unsafe.Pointer(&nonce[0])),
+		ap, al,
+		(*C.uint8_t)(unsafe.Pointer(&out[0])),
+		C.size_t(len(ciphertext)),
+	)
+	runtime.KeepAlive(a.core)
+	if n < 0 {
+		return nil, errAeadOpenFailed
+	}
+	return ret[:len(dst)+int(n)], nil
 }
 
 func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, error) {
@@ -185,76 +266,45 @@ func (device *Device) CreateMessageInitiation(peer *Peer) (*MessageInitiation, e
 	handshake.mutex.Lock()
 	defer handshake.mutex.Unlock()
 
-	// create ephemeral key
+	now := time.Now()
+	var msg MessageInitiation
+	msg.Type = device.headers.init.Load().PickOne()
+	var outErr C.HiddifyBuf
+
+	rc := C.hiddify_wg_noise_create_initiation(
+		(*C.uint8_t)(unsafe.Pointer(&device.staticIdentity.publicKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.remoteStatic[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.precomputedStaticStatic[0])),
+		C.int64_t(now.Unix()),
+		C.uint32_t(now.Nanosecond()),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.localEphemeral[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Ephemeral[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Static[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Timestamp[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.chainKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.hash[0])),
+		&outErr,
+	)
+	if rc != 0 {
+		err := rsTakeError(outErr, "create initiation failed")
+		if err.Error() == "invalid public key" {
+			return nil, errInvalidPublicKey
+		}
+		return nil, err
+	}
+
 	var err error
-	handshake.hash = InitialHash
-	handshake.chainKey = InitialChainKey
-	handshake.localEphemeral, err = newPrivateKey()
-	if err != nil {
-		return nil, err
-	}
-
-	handshake.mixHash(handshake.remoteStatic[:])
-
-	msgType := device.headers.init.Load().PickOne()
-
-	msg := MessageInitiation{
-		Type:      msgType,
-		Ephemeral: handshake.localEphemeral.publicKey(),
-	}
-
-	handshake.mixKey(msg.Ephemeral[:])
-	handshake.mixHash(msg.Ephemeral[:])
-
-	// encrypt static key
-	ss, err := handshake.localEphemeral.sharedSecret(handshake.remoteStatic)
-	if err != nil {
-		return nil, err
-	}
-	var key [chacha20poly1305.KeySize]byte
-	KDF2(
-		&handshake.chainKey,
-		&key,
-		handshake.chainKey[:],
-		ss[:],
-	)
-	aead, _ := chacha20poly1305.New(key[:])
-	aead.Seal(msg.Static[:0], ZeroNonce[:], device.staticIdentity.publicKey[:], handshake.hash[:])
-	handshake.mixHash(msg.Static[:])
-
-	// encrypt timestamp
-	if isZero(handshake.precomputedStaticStatic[:]) {
-		return nil, errInvalidPublicKey
-	}
-	KDF2(
-		&handshake.chainKey,
-		&key,
-		handshake.chainKey[:],
-		handshake.precomputedStaticStatic[:],
-	)
-	timestamp := tai64n.Now()
-	aead, _ = chacha20poly1305.New(key[:])
-	aead.Seal(msg.Timestamp[:0], ZeroNonce[:], timestamp[:], handshake.hash[:])
-
-	// assign index
 	device.indexTable.Delete(handshake.localIndex)
 	msg.Sender, err = device.indexTable.NewIndexForHandshake(peer, handshake)
 	if err != nil {
 		return nil, err
 	}
 	handshake.localIndex = msg.Sender
-
-	handshake.mixHash(msg.Timestamp[:])
 	handshake.state = handshakeInitiationCreated
 	return &msg, nil
 }
 
 func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation) *Peer {
-	var (
-		hash     [blake2s.Size]byte
-		chainKey [blake2s.Size]byte
-	)
-
 	if msg.Type != MessageInitiationType {
 		return nil
 	}
@@ -262,26 +312,22 @@ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation) *Peer {
 	device.staticIdentity.RLock()
 	defer device.staticIdentity.RUnlock()
 
-	mixHash(&hash, &InitialHash, device.staticIdentity.publicKey[:])
-	mixHash(&hash, &hash, msg.Ephemeral[:])
-	mixKey(&chainKey, &InitialChainKey, msg.Ephemeral[:])
-
-	// decrypt static key
-	var peerPK NoisePublicKey
-	var key [chacha20poly1305.KeySize]byte
-	ss, err := device.staticIdentity.privateKey.sharedSecret(msg.Ephemeral)
-	if err != nil {
+	var (
+		peerPK   NoisePublicKey
+		chainKey [blake2s.Size]byte
+		hash     [blake2s.Size]byte
+	)
+	if C.hiddify_wg_noise_consume_init_stage1(
+		(*C.uint8_t)(unsafe.Pointer(&device.staticIdentity.privateKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&device.staticIdentity.publicKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Ephemeral[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Static[0])),
+		(*C.uint8_t)(unsafe.Pointer(&peerPK[0])),
+		(*C.uint8_t)(unsafe.Pointer(&chainKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&hash[0])),
+	) != 0 {
 		return nil
 	}
-	KDF2(&chainKey, &key, chainKey[:], ss[:])
-	aead, _ := chacha20poly1305.New(key[:])
-	_, err = aead.Open(peerPK[:0], ZeroNonce[:], msg.Static[:], hash[:])
-	if err != nil {
-		return nil
-	}
-	mixHash(&hash, &hash, msg.Static[:])
-
-	// lookup peer
 
 	peer := device.LookupPeer(peerPK)
 	if peer == nil || !peer.isRunning.Load() {
@@ -289,36 +335,27 @@ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation) *Peer {
 	}
 
 	handshake := &peer.handshake
-
-	// verify identity
-
 	var timestamp tai64n.Timestamp
+	var newCK, newHash [blake2s.Size]byte
 
 	handshake.mutex.RLock()
-
-	if isZero(handshake.precomputedStaticStatic[:]) {
-		handshake.mutex.RUnlock()
-		return nil
-	}
-	KDF2(
-		&chainKey,
-		&key,
-		chainKey[:],
-		handshake.precomputedStaticStatic[:],
+	rc := C.hiddify_wg_noise_consume_init_stage2(
+		(*C.uint8_t)(unsafe.Pointer(&chainKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&hash[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.precomputedStaticStatic[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Timestamp[0])),
+		(*C.uint8_t)(unsafe.Pointer(&timestamp[0])),
+		(*C.uint8_t)(unsafe.Pointer(&newCK[0])),
+		(*C.uint8_t)(unsafe.Pointer(&newHash[0])),
 	)
-	aead, _ = chacha20poly1305.New(key[:])
-	_, err = aead.Open(timestamp[:0], ZeroNonce[:], msg.Timestamp[:], hash[:])
-	if err != nil {
+	if rc != 0 {
 		handshake.mutex.RUnlock()
 		return nil
 	}
-	mixHash(&hash, &hash, msg.Timestamp[:])
-
-	// protect against replay & flood
-
 	replay := !timestamp.After(handshake.lastTimestamp)
 	flood := time.Since(handshake.lastInitiationConsumption) <= HandshakeInitationRate
 	handshake.mutex.RUnlock()
+
 	if replay {
 		device.log.Verbosef("%v - ConsumeMessageInitiation: handshake replay @ %v", peer, timestamp)
 		return nil
@@ -328,12 +365,9 @@ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation) *Peer {
 		return nil
 	}
 
-	// update handshake state
-
 	handshake.mutex.Lock()
-
-	handshake.hash = hash
-	handshake.chainKey = chainKey
+	handshake.hash = newHash
+	handshake.chainKey = newCK
 	handshake.remoteIndex = msg.Sender
 	handshake.remoteEphemeral = msg.Ephemeral
 	if timestamp.After(handshake.lastTimestamp) {
@@ -344,12 +378,12 @@ func (device *Device) ConsumeMessageInitiation(msg *MessageInitiation) *Peer {
 		handshake.lastInitiationConsumption = now
 	}
 	handshake.state = handshakeInitiationConsumed
-
 	handshake.mutex.Unlock()
 
 	setZero(hash[:])
 	setZero(chainKey[:])
-
+	setZero(newHash[:])
+	setZero(newCK[:])
 	return peer
 }
 
@@ -361,8 +395,6 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	if handshake.state != handshakeInitiationConsumed {
 		return nil, errors.New("handshake initiation must be consumed first")
 	}
-
-	// assign index
 
 	var err error
 	device.indexTable.Delete(handshake.localIndex)
@@ -376,48 +408,27 @@ func (device *Device) CreateMessageResponse(peer *Peer) (*MessageResponse, error
 	msg.Sender = handshake.localIndex
 	msg.Receiver = handshake.remoteIndex
 
-	// create ephemeral key
-
-	handshake.localEphemeral, err = newPrivateKey()
-	if err != nil {
-		return nil, err
-	}
-	msg.Ephemeral = handshake.localEphemeral.publicKey()
-	handshake.mixHash(msg.Ephemeral[:])
-	handshake.mixKey(msg.Ephemeral[:])
-
-	ss, err := handshake.localEphemeral.sharedSecret(handshake.remoteEphemeral)
-	if err != nil {
-		return nil, err
-	}
-	handshake.mixKey(ss[:])
-	ss, err = handshake.localEphemeral.sharedSecret(handshake.remoteStatic)
-	if err != nil {
-		return nil, err
-	}
-	handshake.mixKey(ss[:])
-
-	// add preshared key
-
-	var tau [blake2s.Size]byte
-	var key [chacha20poly1305.KeySize]byte
-
-	KDF3(
-		&handshake.chainKey,
-		&tau,
-		&key,
-		handshake.chainKey[:],
-		handshake.presharedKey[:],
+	var newCK, newHash [blake2s.Size]byte
+	var outErr C.HiddifyBuf
+	rc := C.hiddify_wg_noise_create_response(
+		(*C.uint8_t)(unsafe.Pointer(&handshake.chainKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.hash[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.remoteEphemeral[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.remoteStatic[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.presharedKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&handshake.localEphemeral[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Ephemeral[0])),
+		(*C.uint8_t)(unsafe.Pointer(&msg.Empty[0])),
+		(*C.uint8_t)(unsafe.Pointer(&newCK[0])),
+		(*C.uint8_t)(unsafe.Pointer(&newHash[0])),
+		&outErr,
 	)
-
-	handshake.mixHash(tau[:])
-
-	aead, _ := chacha20poly1305.New(key[:])
-	aead.Seal(msg.Empty[:0], ZeroNonce[:], nil, handshake.hash[:])
-	handshake.mixHash(msg.Empty[:])
-
+	if rc != 0 {
+		return nil, rsTakeError(outErr, "create response failed")
+	}
+	handshake.chainKey = newCK
+	handshake.hash = newHash
 	handshake.state = handshakeResponseCreated
-
 	return &msg, nil
 }
 
@@ -426,145 +437,84 @@ func (device *Device) ConsumeMessageResponse(msg *MessageResponse) *Peer {
 		return nil
 	}
 
-	// lookup handshake by receiver
-
 	lookup := device.indexTable.Lookup(msg.Receiver)
 	handshake := lookup.handshake
 	if handshake == nil {
 		return nil
 	}
 
-	var (
-		hash     [blake2s.Size]byte
-		chainKey [blake2s.Size]byte
-	)
-
+	var newCK, newHash [blake2s.Size]byte
 	ok := func() bool {
-		// lock handshake state
-
 		handshake.mutex.RLock()
 		defer handshake.mutex.RUnlock()
-
 		if handshake.state != handshakeInitiationCreated {
 			return false
 		}
-
-		// lock private key for reading
-
 		device.staticIdentity.RLock()
 		defer device.staticIdentity.RUnlock()
-
-		// finish 3-way DH
-
-		mixHash(&hash, &handshake.hash, msg.Ephemeral[:])
-		mixKey(&chainKey, &handshake.chainKey, msg.Ephemeral[:])
-
-		ss, err := handshake.localEphemeral.sharedSecret(msg.Ephemeral)
-		if err != nil {
-			return false
-		}
-		mixKey(&chainKey, &chainKey, ss[:])
-		setZero(ss[:])
-
-		ss, err = device.staticIdentity.privateKey.sharedSecret(msg.Ephemeral)
-		if err != nil {
-			return false
-		}
-		mixKey(&chainKey, &chainKey, ss[:])
-		setZero(ss[:])
-
-		// add preshared key (psk)
-
-		var tau [blake2s.Size]byte
-		var key [chacha20poly1305.KeySize]byte
-		KDF3(
-			&chainKey,
-			&tau,
-			&key,
-			chainKey[:],
-			handshake.presharedKey[:],
-		)
-		mixHash(&hash, &hash, tau[:])
-
-		// authenticate transcript
-
-		aead, _ := chacha20poly1305.New(key[:])
-		_, err = aead.Open(nil, ZeroNonce[:], msg.Empty[:], hash[:])
-		if err != nil {
-			return false
-		}
-		mixHash(&hash, &hash, msg.Empty[:])
-		return true
+		return C.hiddify_wg_noise_consume_response(
+			(*C.uint8_t)(unsafe.Pointer(&handshake.chainKey[0])),
+			(*C.uint8_t)(unsafe.Pointer(&handshake.hash[0])),
+			(*C.uint8_t)(unsafe.Pointer(&handshake.localEphemeral[0])),
+			(*C.uint8_t)(unsafe.Pointer(&device.staticIdentity.privateKey[0])),
+			(*C.uint8_t)(unsafe.Pointer(&handshake.presharedKey[0])),
+			(*C.uint8_t)(unsafe.Pointer(&msg.Ephemeral[0])),
+			(*C.uint8_t)(unsafe.Pointer(&msg.Empty[0])),
+			(*C.uint8_t)(unsafe.Pointer(&newCK[0])),
+			(*C.uint8_t)(unsafe.Pointer(&newHash[0])),
+		) == 0
 	}()
-
 	if !ok {
 		return nil
 	}
 
-	// update handshake state
-
 	handshake.mutex.Lock()
-
-	handshake.hash = hash
-	handshake.chainKey = chainKey
+	handshake.hash = newHash
+	handshake.chainKey = newCK
 	handshake.remoteIndex = msg.Sender
 	handshake.state = handshakeResponseConsumed
-
 	handshake.mutex.Unlock()
 
-	setZero(hash[:])
-	setZero(chainKey[:])
-
+	setZero(newHash[:])
+	setZero(newCK[:])
 	return lookup.peer
 }
 
-/* Derives a new keypair from the current handshake state
- *
- */
 func (peer *Peer) BeginSymmetricSession() error {
 	device := peer.device
 	handshake := &peer.handshake
 	handshake.mutex.Lock()
 	defer handshake.mutex.Unlock()
 
-	// derive keys
-
 	var isInitiator bool
-	var sendKey [chacha20poly1305.KeySize]byte
-	var recvKey [chacha20poly1305.KeySize]byte
-
-	if handshake.state == handshakeResponseConsumed {
-		KDF2(
-			&sendKey,
-			&recvKey,
-			handshake.chainKey[:],
-			nil,
-		)
+	var initFlag C.uint8_t
+	switch handshake.state {
+	case handshakeResponseConsumed:
 		isInitiator = true
-	} else if handshake.state == handshakeResponseCreated {
-		KDF2(
-			&recvKey,
-			&sendKey,
-			handshake.chainKey[:],
-			nil,
-		)
+		initFlag = 1
+	case handshakeResponseCreated:
 		isInitiator = false
-	} else {
+		initFlag = 0
+	default:
 		return fmt.Errorf("invalid state for keypair derivation: %v", handshake.state)
 	}
 
-	// zero handshake
+	var sendKey, recvKey [chacha20poly1305.KeySize]byte
+	C.hiddify_wg_noise_derive_keys(
+		(*C.uint8_t)(unsafe.Pointer(&handshake.chainKey[0])),
+		initFlag,
+		(*C.uint8_t)(unsafe.Pointer(&sendKey[0])),
+		(*C.uint8_t)(unsafe.Pointer(&recvKey[0])),
+	)
 
 	setZero(handshake.chainKey[:])
-	setZero(handshake.hash[:]) // Doesn't necessarily need to be zeroed. Could be used for something interesting down the line.
+	setZero(handshake.hash[:])
 	setZero(handshake.localEphemeral[:])
 	peer.handshake.state = handshakeZeroed
 
-	// create AEAD instances
-
 	keypair := new(Keypair)
-	keypair.send, _ = chacha20poly1305.New(sendKey[:])
-	keypair.receive, _ = chacha20poly1305.New(recvKey[:])
+	keypair.send = newRsWgAEAD(&sendKey)
+	keypair.receive = newRsWgAEAD(&recvKey)
 
 	setZero(sendKey[:])
 	setZero(recvKey[:])
@@ -575,12 +525,8 @@ func (peer *Peer) BeginSymmetricSession() error {
 	keypair.localIndex = peer.handshake.localIndex
 	keypair.remoteIndex = peer.handshake.remoteIndex
 
-	// remap index
-
 	device.indexTable.SwapIndexForKeypair(handshake.localIndex, keypair)
 	handshake.localIndex = 0
-
-	// rotate key pairs
 
 	keypairs := &peer.keypairs
 	keypairs.Lock()
@@ -606,13 +552,11 @@ func (peer *Peer) BeginSymmetricSession() error {
 		keypairs.previous = nil
 		device.DeleteKeypair(previous)
 	}
-
 	return nil
 }
 
 func (peer *Peer) ReceivedWithKeypair(receivedKeypair *Keypair) bool {
 	keypairs := &peer.keypairs
-
 	if keypairs.next.Load() != receivedKeypair {
 		return false
 	}
@@ -631,26 +575,21 @@ func (peer *Peer) ReceivedWithKeypair(receivedKeypair *Keypair) bool {
 
 func (device *Device) JunkPackets() [][]byte {
 	var bufs [][]byte
-
 	min := device.junk.min.Load()
 	max := device.junk.max.Load()
-
 	for range device.junk.count.Load() {
 		buf := make([]byte, min+fastrandn(max-min))
 		rand.Read(buf)
 		bufs = append(bufs, buf)
 	}
-
 	return bufs
 }
 
 func (device *Device) HeaderProtectionCipher(salt []byte) (*chacha20.Cipher, error) {
 	device.headerProtection.RLock()
 	defer device.headerProtection.RUnlock()
-
 	if device.headerProtection.key.IsZero() {
 		return nil, nil
 	}
-
 	return chacha20.NewUnauthenticatedCipher(device.headerProtection.key[:], salt)
 }
