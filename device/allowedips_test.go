@@ -6,11 +6,27 @@
 package device
 
 import (
+	"encoding/binary" //H
+	"math/bits"       //H
 	"math/rand"
 	"net"
 	"net/netip"
 	"testing"
 )
+
+func commonBits(ip1, ip2 []byte) uint8 { //H
+	size := len(ip1)         //H
+	if size == net.IPv4len { //H
+		return uint8(bits.LeadingZeros32(binary.BigEndian.Uint32(ip1) ^ binary.BigEndian.Uint32(ip2))) //H
+	} else if size == net.IPv6len { //H
+		x := binary.BigEndian.Uint64(ip1) ^ binary.BigEndian.Uint64(ip2) //H
+		if x != 0 {                                                      //H
+			return uint8(bits.LeadingZeros64(x)) //H
+		} //H
+		return 64 + uint8(bits.LeadingZeros64(binary.BigEndian.Uint64(ip1[8:])^binary.BigEndian.Uint64(ip2[8:]))) //H
+	} //H
+	panic("Wrong size bit string") //H
+} //H
 
 type testPairCommonBits struct {
 	s1    []byte
@@ -40,9 +56,8 @@ func TestCommonBits(t *testing.T) {
 }
 
 func benchmarkTrie(peerNumber, addressNumber, _ int, b *testing.B) {
-	var trie *trieEntry
+	var allowedIPs AllowedIPs //H
 	var peers []*Peer
-	root := parentIndirection{&trie, 2}
 
 	rng := rand.New(rand.NewSource(1))
 
@@ -57,13 +72,13 @@ func benchmarkTrie(peerNumber, addressNumber, _ int, b *testing.B) {
 		rng.Read(addr[:])
 		cidr := uint8(rng.Uint32() % (AddressLength * 8))
 		index := rng.Int() % peerNumber
-		root.insert(addr[:], cidr, peers[index])
+		allowedIPs.Insert(netip.PrefixFrom(netip.AddrFrom4(addr), int(cidr)), peers[index]) //H
 	}
 
 	for n := 0; n < b.N; n++ {
 		var addr [AddressLength]byte
 		rng.Read(addr[:])
-		trie.lookup(addr[:])
+		allowedIPs.Lookup(addr[:]) //H
 	}
 }
 
@@ -170,7 +185,7 @@ func TestTrieIPv4(t *testing.T) {
 	allowedIPs.RemoveByPeer(e)
 	allowedIPs.RemoveByPeer(g)
 	allowedIPs.RemoveByPeer(h)
-	if allowedIPs.IPv4 != nil || allowedIPs.IPv6 != nil {
+	if !allowedIPs.isEmpty() { //H
 		t.Error("Expected removing all the peers to empty trie, but it did not")
 	}
 

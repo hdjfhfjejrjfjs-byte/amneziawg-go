@@ -135,7 +135,7 @@ func TestTrieRandom(t *testing.T) {
 		allowedIPs.RemoveByPeer(peers[p])
 	}
 
-	if allowedIPs.IPv4 != nil || allowedIPs.IPv6 != nil {
+	if !allowedIPs.isEmpty() { //H
 		t.Error("Failed to remove all nodes from trie by peer")
 	}
 }
