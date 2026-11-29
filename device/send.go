@@ -12,13 +12,11 @@ import (
 	"errors"
 	"net"
 	"os"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/amnezia-vpn/amneziawg-go/v3/conn"
 	"github.com/amnezia-vpn/amneziawg-go/v3/tun"
-	"golang.org/x/crypto/chacha20poly1305"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 )
@@ -588,71 +586,11 @@ func (peer *Peer) randomTrailer(packetSize int) int {
  * Obs. One instance per core
  */
 func (device *Device) RoutineEncryption(id int) {
-	var nonce [chacha20poly1305.NonceSize]byte
-
 	defer device.log.Verbosef("Routine: encryption worker %d - stopped", id)
 	device.log.Verbosef("Routine: encryption worker %d - started", id)
 
 	for elemsContainer := range device.queue.encryption.c {
-		for _, elem := range elemsContainer.elems {
-			udpWindow := elem.padding + MinMessageSize + uint32(len(elem.packet))
-			if elem.peer.udpWindow.Load() < udpWindow {
-				elem.peer.udpWindow.Store(udpWindow)
-			}
-
-			// fill crypto padding
-			crypt := elem.buffer[:elem.padding]
-			rand.Read(crypt)
-
-			// populate header fields
-			header := elem.buffer[elem.padding : elem.padding+MessageTransportHeaderSize]
-
-			fieldType := header[0:4]
-			fieldReceiver := header[4:8]
-			fieldNonce := header[8:16]
-
-			binary.LittleEndian.PutUint32(fieldType, device.headers.transport.Load().PickOne())
-			binary.LittleEndian.PutUint32(fieldReceiver, elem.keypair.remoteIndex)
-			binary.LittleEndian.PutUint64(fieldNonce, elem.nonce)
-
-			packetSize := len(elem.packet) + MinMessageSize + int(elem.padding)
-			mtu := int(device.tun.mtu.Load())
-
-			paddingSize := elem.peer.randomPaddingAddition(packetSize)
-			if paddingSize < 0 {
-				paddingSize = elem.peer.randomTrailer(packetSize)
-			}
-			if paddingSize < 0 {
-				// pad content to multiple of 16
-				paddingSize = calculatePaddingSize(len(elem.packet), mtu)
-			}
-
-			// append trailing zeroes
-			oldLen := len(elem.packet)
-			elem.packet = slices.Grow(elem.packet, paddingSize)
-			elem.packet = elem.packet[:oldLen+paddingSize]
-			clear(elem.packet[oldLen:])
-
-			// encrypt content and release to consumer
-
-			binary.LittleEndian.PutUint64(nonce[4:], elem.nonce)
-			elem.packet = elem.keypair.send.Seal(
-				elem.buffer[:elem.padding+MessageTransportHeaderSize],
-				nonce[:],
-				elem.packet,
-				nil,
-			)
-
-			cip, err := device.HeaderProtectionCipher(crypt[:HeaderCipherNonceSize])
-			if err != nil {
-				device.log.Errorf("Routing: header obfuscation failed - packet dropped")
-				elem.packet = nil
-				continue
-			}
-			if cip != nil {
-				cip.XORKeyStream(header, header)
-			}
-		}
+		device.rsEncryptBatch(elemsContainer.elems) //H
 		elemsContainer.Unlock()
 	}
 }
