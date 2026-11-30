@@ -1,0 +1,24 @@
+[package]
+name = "amneziawg-rs"
+version = "0.1.0"
+edition = "2024"
+description = "Pure-Rust async AmneziaWG v1.5/v2/v3 protocol engine and Outline StreamDialer built on wireguard-rs and sing"
+license = "MIT"
+
+[dependencies]
+wireguard-rs = { git = "https://github.com/hdjfhfjejrjfjs-byte/wireguard-go.git", branch = "v5" }
+sing = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing.git", branch = "v5" }
+sing-tun = { git = "https://github.com/hdjfhfjejrjfjs-byte/sing-tun.git", branch = "dev" }
+async-trait = "0.1"
+base64 = "0.22"
+chacha20 = "0.9"
+cipher = "0.4"
+hex = "0.4"
+parking_lot = "0.12"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_yaml_ng = "0.10"
+tokio = { version = "1.43", features = ["rt", "net", "sync", "time", "io-util", "macros"] }
+
+[dev-dependencies]
+tokio = { version = "1.43", features = ["full", "test-util"] }
